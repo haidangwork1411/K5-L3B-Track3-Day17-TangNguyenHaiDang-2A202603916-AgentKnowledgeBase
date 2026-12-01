@@ -1,0 +1,69 @@
+{
+  "wiki": {
+    "pages": 110,
+    "topics": 22,
+    "duplicates": 16,
+    "conflict_lines": 10,
+    "calls": 122,
+    "input_tokens": 185403,
+    "output_tokens": 40031,
+    "llm_seconds": 1080.4,
+    "cost_usd": 0.1296,
+    "cost_accounting": {
+      "smoke_calls": 18,
+      "cumulative_calls": 140,
+      "cumulative_input_tokens": 198447,
+      "cumulative_output_tokens": 44721,
+      "cumulative_paid_tier_equivalent_usd": 0.14366845,
+      "actual_provider_charge_usd": null
+    }
+  },
+  "graph": {
+    "nodes": 658,
+    "edges": 2414,
+    "node_types": {
+      "Symbol": 266,
+      "Page": 110,
+      "Option": 79,
+      "Feature": 60,
+      "Method": 31,
+      "Value": 27,
+      "Library": 24,
+      "Component": 24,
+      "Event": 12,
+      "Section": 11,
+      "Object": 11,
+      "Mode": 3
+    },
+    "relations": {
+      "MENTIONED_IN": 499,
+      "MENTIONS": 434,
+      "LINKS_TO": 347,
+      "RELATED": 316,
+      "MEMBER_OF": 256,
+      "IN_SECTION": 110,
+      "PART_OF": 110,
+      "CONFIGURED_BY": 105,
+      "NEXT": 95,
+      "REQUIRES": 75,
+      "DEFAULT_IS": 36,
+      "ALTERNATIVE_TO": 9,
+      "REPLACED_BY": 9,
+      "INCOMPATIBLE_WITH": 8,
+      "IGNORES": 5
+    },
+    "calls": 100,
+    "input_tokens": 142588,
+    "output_tokens": 27950,
+    "llm_seconds": 832.8,
+    "cost_usd": 0.1127,
+    "cost_accounting": {
+      "smoke_calls": 10,
+      "cumulative_calls": 110,
+      "cumulative_input_tokens": 146983,
+      "cumulative_output_tokens": 28544,
+      "cumulative_paid_tier_equivalent_usd": 0.1154549,
+      "actual_provider_charge_usd": null
+    }
+  }
+}

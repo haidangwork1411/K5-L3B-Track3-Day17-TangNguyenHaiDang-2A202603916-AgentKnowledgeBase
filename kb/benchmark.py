@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from collections import defaultdict
 
@@ -43,8 +44,8 @@ def load_questions() -> list[dict]:
 def page_recall(pages: list[str], gold: list[str]) -> float | None:
     """Fraction of gold pages that appear in `pages`. None when there are no gold pages
     (unanswerable questions), so they do not distort the average."""
-    # Part 7 — TODO: recall over gold pages, None for empty gold
-    raise NotImplementedError("TODO(Part 7): recall over gold pages, None for empty gold")
+    expected = set(gold)
+    return len(set(pages) & expected) / len(expected) if expected else None
 
 
 JUDGE_SYSTEM = """You grade answers about a software SDK against a reference answer.
@@ -64,8 +65,22 @@ def judge(q: dict, answer: str) -> dict:
     """LLM-as-judge on the strong tier. Returns {"score": float in {0, 0.5, 1}, "reason": str}.
     Shortcut without an LLM call: for an unanswerable question, an answer containing ABSTAIN
     scores 1. Clamp anything unexpected to the nearest allowed value."""
-    # Part 7 — TODO: abstention shortcut, prompt, parse, clamp
-    raise NotImplementedError("TODO(Part 7): abstention shortcut, prompt, parse, clamp")
+    if q["type"] == "unanswerable" and ABSTAIN in answer.lower():
+        return {"score": 1.0, "reason": "Correct abstention"}
+    prompt = f"Question: {q['question']}\nReference: {json.dumps(q['expected'], ensure_ascii=False)}\nAnswer: {answer}"
+    data = llm.parse_json(llm.chat(prompt, system=JUDGE_SYSTEM, tier="strong"), default={})
+    if not isinstance(data, dict):
+        data = {}
+    valid = True
+    try:
+        score = float(data["score"])
+        if not math.isfinite(score):
+            raise ValueError("non-finite score")
+    except (KeyError, TypeError, ValueError):
+        score = 0.0
+        valid = False
+    return {"score": min((0.0, 0.5, 1.0), key=lambda value: abs(value - score)),
+            "reason": str(data.get("reason") or "Invalid or missing judge response"), "valid": valid}
 
 
 # --------------------------------------------------------------------------- run
@@ -76,18 +91,28 @@ def run_one(system: str, fn, q: dict) -> dict:
     try:
         out = fn(q["question"])
         error = None
+    except llm.QuotaExceededError:
+        raise
     except Exception as e:                                   # a broken system must not kill the run
         out, error = {"answer": "", "pages": []}, f"{type(e).__name__}: {e}"
     latency = time.perf_counter() - t0
     u = llm.reset_usage()
-    verdict = judge(q, out["answer"]) if not error else {"score": 0.0, "reason": error}
+    try:
+        verdict = judge(q, out["answer"]) if not error else {"score": 0.0, "reason": error}
+        if not verdict.get("valid", True):
+            error = "Invalid judge response"
+    except llm.QuotaExceededError:
+        raise
+    except Exception as exc:
+        error = f"Judge {type(exc).__name__}: {exc}"
+        verdict = {"score": 0.0, "reason": error}
     llm.reset_usage()
     return {"id": q["id"], "type": q["type"], "system": system, "answer": out["answer"],
             "pages": out.get("pages", []), "recall": page_recall(out.get("pages", []), q["gold_pages"]),
             "score": verdict["score"], "reason": verdict["reason"], "error": error,
             "latency_s": round(latency, 2), "llm_seconds": round(u.seconds, 2), "calls": u.calls,
             "input_tokens": u.input_tokens, "output_tokens": u.output_tokens,
-            "cost_usd": round(u.cost_usd(), 5),
+            "cost_usd": u.cost_usd(),
             # USD per 1M tokens (in, out) for the tiers this run used, so the report states the
             # prices the cost was computed with rather than whatever .env holds at report time.
             "price": {t: list(config.PRICE[t]) for t, (tin, tout) in u.by_tier.items() if tin or tout},
@@ -103,7 +128,8 @@ def run(systems: list[str], ids: list[str] | None = None) -> None:
     questions = [q for q in load_questions() if not ids or q["id"] in ids]
     done = set()
     if RESULTS.exists():
-        done = {(r["system"], r["id"]) for r in map(json.loads, RESULTS.read_text().splitlines())}
+        latest = {(r["system"], r["id"]): r for r in map(json.loads, RESULTS.read_text().splitlines())}
+        done = {key for key, row in latest.items() if not row.get("error")}
     jobs = [(s, q) for s in systems for q in questions if (s, q["id"]) not in done]
     print(f"{len(jobs)} runs to do ({len(done)} already in {RESULTS.name}), {config.WORKERS} workers")
     with RESULTS.open("a") as f:

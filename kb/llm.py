@@ -22,13 +22,54 @@ import threading
 import time
 import urllib.request
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Callable, Iterator
+from zoneinfo import ZoneInfo
 
 from . import config
 
 _CACHE_FILE = config.CACHE_DIR / "llm_cache.jsonl"
 _lock = threading.Lock()
 _cache: dict[str, dict] | None = None
+_rate_lock = threading.Lock()
+_last_request = 0.0
+
+
+class QuotaExceededError(RuntimeError):
+    pass
+
+
+def _gemini_quota(model: str, system: str, prompt: str) -> None:
+    path = config.ROOT / "out" / "gemini_quota_attempts.jsonl"
+    reserve = len((system + prompt).encode("utf-8")) + 4096
+    if reserve > 250000:
+        raise QuotaExceededError("estimated request exceeds TPM budget")
+    while True:
+        now = time.time()
+        today = datetime.fromtimestamp(now, ZoneInfo("America/Los_Angeles")).date()
+        rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        rows = [r for r in rows if r["model"] == model]
+        if sum(datetime.fromtimestamp(r["time"], ZoneInfo("America/Los_Angeles")).date() == today for r in rows) >= 500:
+            raise QuotaExceededError(f"local daily request limit reached for {model}")
+        recent = [r for r in rows if r["time"] > now - 60]
+        if len(recent) < 15 and sum(r["reserved_input"] for r in recent) + reserve <= 250000:
+            with path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"time": now, "model": model, "reserved_input": reserve}) + "\n")
+            return
+        time.sleep(max(0.1, min(60, min(r["time"] for r in recent) + 60 - now)))
+
+
+def _record_cost(key: str, provider: str, model: str, tier: str, tin: int, tout: int, cached: bool) -> None:
+    phase = os.getenv("LAB_COST_PHASE")
+    if not phase or provider == "stub":
+        return
+    pin, pout = config.PRICE[tier]
+    row = {"phase": phase, "provider": provider, "model": model, "tier": tier, "key": key,
+           "input_tokens": tin, "output_tokens": tout, "price_per_million": [pin, pout],
+           "cached": cached, "estimated_usd": (tin * pin + tout * pout) / 1e6}
+    with _lock:
+        with (config.OUT / "cost_events.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row) + "\n")
 
 
 @dataclass
@@ -98,8 +139,29 @@ def imap(fn: Callable, items: list, workers: int | None = None) -> Iterator:
             with _lock:
                 _merge(parent, child)
 
-    with ThreadPoolExecutor(max_workers=workers or config.WORKERS) as pool:
-        yield from pool.map(run, items)
+    limit = workers or config.WORKERS
+    with ThreadPoolExecutor(max_workers=limit) as pool:
+        pending = []
+        iterator = iter(items)
+        try:
+            for _ in range(limit):
+                try:
+                    item = next(iterator)
+                except StopIteration:
+                    break
+                pending.append(pool.submit(run, item))
+            while pending:
+                future = pending.pop(0)
+                result = future.result()
+                yield result
+                try:
+                    item = next(iterator)
+                except StopIteration:
+                    continue
+                pending.append(pool.submit(run, item))
+        finally:
+            for future in pending:
+                future.cancel()
 
 
 def pmap(fn: Callable, items: list, workers: int | None = None) -> list:
@@ -171,7 +233,7 @@ def _bedrock(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str
 def _openai(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
     from openai import OpenAI
 
-    client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None)
+    client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None, max_retries=0)
     resp = client.chat.completions.create(
         # Newer OpenAI models take max_completion_tokens and reject a custom temperature.
         model=model, max_completion_tokens=max_tokens,
@@ -231,7 +293,8 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
     """Single-turn completion. `tier` is 'strong' or 'fast' (see .env)."""
     provider = os.getenv("LLM_PROVIDER", config.LLM_PROVIDER).lower()
     model = config.MODEL_STRONG if tier == "strong" else config.MODEL_FAST
-    key = _cache_key(f"{provider}:{model}", system, prompt, max_tokens)
+    endpoint = os.getenv("OPENAI_BASE_URL", "").rstrip("/") if provider == "openai" else ""
+    key = _cache_key(f"{provider}:{endpoint}:{model}", system, prompt, max_tokens)
     cache = _load_cache()
     use_cache = use_cache and os.getenv("LLM_NO_CACHE", "") != "1"
     u = usage()
@@ -244,16 +307,35 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
         u.by_tier[tier][0] += row["in"]
         u.by_tier[tier][1] += row["out"]
         u.seconds += row.get("sec", 0.0)   # replay the original latency so cached runs stay comparable
+        _record_cost(key, provider, model, tier, row["in"], row["out"], True)
         return row["text"]
 
     fn = _PROVIDERS[provider]
     t0 = time.time()
     for attempt in range(4):
         try:
+            interval = float(os.getenv("LAB_REQUEST_INTERVAL", "0"))
+            if provider != "stub" and (interval > 0 or os.getenv("LAB_GEMINI_QUOTA") == "1"):
+                global _last_request
+                with _rate_lock:
+                    delay = max(0.0, _last_request + interval - time.monotonic())
+                    if delay:
+                        time.sleep(delay)
+                    if os.getenv("LAB_GEMINI_QUOTA") == "1":
+                        _gemini_quota(model, system, prompt)
+                    _last_request = time.monotonic()
             text, tin, tout = fn(model, system, prompt, max_tokens)
             break
+        except QuotaExceededError:
+            raise
         except Exception as exc:  # retry transient errors with backoff
-            if attempt == 3 or provider == "stub":
+            status = getattr(exc, "status_code", getattr(exc, "code", None))
+            details = str(exc).lower()
+            if status == 429:
+                daily = any(term in details for term in ("perday", "per_day", "per day", "daily"))
+                if daily or attempt == 3:
+                    raise QuotaExceededError("daily quota" if daily else "rate limit or quota (unclassified)") from exc
+            if attempt == 3 or provider == "stub" or status in (401, 402, 403):
                 raise
             wait = 2 ** attempt * 3
             print(f"  [llm] {type(exc).__name__}: {str(exc)[:120]} -> retry in {wait}s")
@@ -271,6 +353,7 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
             cache[key] = row
             with _CACHE_FILE.open("a") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        _record_cost(key, provider, model, tier, tin, tout, False)
     return text
 
 

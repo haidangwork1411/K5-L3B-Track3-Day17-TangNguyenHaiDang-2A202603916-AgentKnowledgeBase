@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+import hashlib
+import json
 import re
 from pathlib import Path
 
@@ -54,6 +56,14 @@ PRICE = {
     "strong": (float(os.getenv("PRICE_STRONG_IN", "2")), float(os.getenv("PRICE_STRONG_OUT", "10"))),
     "fast": (float(os.getenv("PRICE_FAST_IN", "0.10")), float(os.getenv("PRICE_FAST_OUT", "0.50"))),
 }
+
+if os.getenv("LAB_RUN_ISOLATED") == "1":
+    identity = [LLM_PROVIDER, os.getenv("OPENAI_BASE_URL", "").rstrip("/"), MODEL_FAST, MODEL_STRONG,
+                EMBED_MODEL, os.getenv("EMBED_BASE_URL", "")]
+    run_id = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
+    OUT = ROOT / "out" / "runs" / run_id
+    CACHE_DIR = OUT / "cache"
+    WIKI_DIR = OUT / "wiki"
 
 for _d in (RAW_DIR, WIKI_DIR, OUT, CACHE_DIR):
     _d.mkdir(parents=True, exist_ok=True)

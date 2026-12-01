@@ -45,8 +45,50 @@ def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
         most ~max_chars, each piece keeping the same breadcrumb.
       * Chunk text = breadcrumb + "\\n\\n" + body. Use _chunk() to build the dict.
     """
-    # Part 2 — TODO: walk the lines, track the heading path, flush a chunk per section
-    raise NotImplementedError("TODO(Part 2): walk the lines, track the heading path, flush a chunk per section")
+    chunks, path, blocks, block = [], [], [], []
+    in_code = False
+
+    def flush_block():
+        text = "\n".join(block).strip()
+        while len(text) > max_chars > 0 and "```" not in text:
+            split = max(text.rfind("\n", 0, max_chars + 1), text.rfind(" ", 0, max_chars + 1))
+            if split <= 0:
+                split = max_chars
+            blocks.append(text[:split].rstrip())
+            text = text[split:].lstrip()
+        if text:
+            blocks.append(text)
+        block.clear()
+
+    def flush_section():
+        flush_block()
+        breadcrumb = " > ".join([page["title"]] + [text for _, text in path])
+        piece = ""
+        for text in blocks:
+            if piece and len(piece) + 2 + len(text) > max_chars:
+                chunks.append(_chunk(page, len(chunks), breadcrumb, breadcrumb + "\n\n" + piece))
+                piece = ""
+            piece = piece + "\n\n" + text if piece else text
+        if piece:
+            chunks.append(_chunk(page, len(chunks), breadcrumb, breadcrumb + "\n\n" + piece))
+        blocks.clear()
+
+    for line in page["markdown"].splitlines():
+        if _FENCE.match(line):
+            in_code = not in_code
+            block.append(line)
+        elif not in_code and (heading := _HEADING.match(line)):
+            flush_section()
+            level, text = len(heading.group(1)), heading.group(2).strip()
+            path = [(n, name) for n, name in path if n < level]
+            if level > 1:
+                path.append((level, text))
+        elif not in_code and not line.strip():
+            flush_block()
+        else:
+            block.append(line)
+    flush_section()
+    return chunks
 
 
 def _chunk(page: dict, i: int, breadcrumb: str, text: str) -> dict:
